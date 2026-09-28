@@ -354,6 +354,7 @@ def render_review(path: Path, candidates: list[dict[str, object]], failure: str 
             f"<td><input class='form' value='{form}' placeholder='例: 獣神化・改'></td>"
             f"<td><label class='checkbox-target'><input class='group-selected' type='checkbox' aria-label='{cell_number}番を同キャラ候補に選択'><span>選択</span></label></td>"
             "<td><input class='family' placeholder='空欄なら既存値／名前を使用'></td>"
+            "<td class='issues'></td>"
             f"<td><label class='checkbox-target'><input class='confirmed' type='checkbox' aria-label='{cell_number}番を確認済みにする'><span>確認</span></label></td>"
             "</tr>"
         )
@@ -369,29 +370,159 @@ input.name,input.family{width:17rem}.failure{color:#a00}button{font:inherit;padd
 .group-tools{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;margin:1rem 0}.group-tools input{width:17rem;padding:.4rem}
 .checkbox-target{display:inline-flex;align-items:center;justify-content:center;gap:.35rem;min-width:64px;min-height:48px;cursor:pointer}
 .checkbox-target input{width:26px;height:26px;accent-color:#2563eb;cursor:pointer}.checkbox-target span{font-size:.85rem}
-tbody tr:has(.group-selected:checked){background:#eff6ff}
+th .checkbox-target{min-height:32px;font-weight:normal}
+tbody tr.has-issues{background:#fff7e0}tbody tr:has(.group-selected:checked){background:#eff6ff}
+td.issues{color:#9a4b00;font-size:.85rem;min-width:9rem}input.family.suggested{background:#f3f7ff;border:1px dashed #7a9cd6}
+#summary{font-weight:bold}
 </style></head><body><h1>図鑑の名前を確認</h1>
 <p>画像を見て No・名前・形態の候補を確認し、正しい行だけ「確認済み」を選んでください。同キャラキーは空欄なら既存値を残し、新規登録なら名前を使います。既存キャラの名前と形態は CSV 取り込みで更新されます。</p>
 FAILURE
-<p>キーを設定する行を「まとめる」で選びます。前形態（獣神化前など）が1件あれば、その名前を共通キーにできます。前形態がない行は、名前の最後の半角スペースより後ろを行ごとのキーにできます。ここでは行は合体せず、同キャラキーを揃えます。実の被り判定はアプリの設定に従います。</p>
-<div class="group-tools"><button id="apply-preform" type="button">前形態の名前でまとめる</button><button id="apply-name-suffix" type="button">スペース後の名前をキーに設定</button><label for="group-key">別のキーを使う</label><input id="group-key" placeholder="例: 三日月宗近"><button id="apply-group" type="button">入力キーで設定</button></div>
+<p>同キャラキーには候補（点線の枠）を最初から入れています。形態が「〜前」の行は名前そのもの、それ以外は名前の最後の半角スペースより後ろ、スペースがなければ「：」より前です。名前や形態を直すと候補も付け直し、自分で入力したキーは変えません。どれにも当てはまらない行は「キー未定」として黄色で示します。</p>
+<p>黄色の行は「要確認」の理由を見て直してください。形態違いをまとめ直すときは「まとめる」で行を選びます（見出しで全選択、Shift を押しながらで範囲選択）。前形態が1件だけ含まれていれば、その名前を共通キーにできます。実の被り判定はアプリの設定に従います。</p>
+<div class="group-tools"><button id="apply-preform" type="button">前形態の名前でまとめる</button><label for="group-key">別のキーを使う</label><input id="group-key" placeholder="例: 三日月宗近"><button id="apply-group" type="button">入力キーで設定</button></div>
 <p id="group-message" role="status"></p>
-<table><thead><tr><th>マス</th><th>詳細画面上部</th><th>図鑑No</th><th>名前</th><th>右上表示</th><th>形態候補</th><th>まとめる</th><th>同キャラキー</th><th>確認済み</th></tr></thead>
+<p id="summary" role="status"></p>
+<div class="group-tools"><button id="confirm-clean" type="button">黄色でない行をすべて確認済みにする</button></div>
+<table><thead><tr><th>マス</th><th>詳細画面上部</th><th>図鑑No</th><th>名前</th><th>右上表示</th><th>形態候補</th><th>まとめる<br><label class="checkbox-target"><input id="select-all" type="checkbox" aria-label="すべての行を選択"><span>全選択</span></label></th><th>同キャラキー</th><th>要確認</th><th>確認済み</th></tr></thead>
 <tbody>ROWS</tbody></table>
 <button id="download" type="button">確認済みのCSVを保存</button>
 <p id="message" role="status"></p>
 <script>
+// Variant kanji the OCR and the game mix up; rows whose keys differ only by these are flagged, never merged.
+const KANJI_VARIANTS = [['條','条'],['樓','楼'],['霸','覇'],['澤','沢'],['國','国'],['邊','辺'],['邉','辺'],['齊','斉'],['齋','斎'],
+  ['櫻','桜'],['龍','竜'],['髙','高'],['﨑','崎'],['濱','浜'],['廣','広'],['實','実'],['藏','蔵'],['學','学'],['會','会'],['眞','真'],
+  ['氣','気'],['惠','恵'],['戀','恋'],['聲','声'],['黑','黒'],['圓','円'],['劍','剣'],['將','将'],['鐵','鉄'],['壽','寿'],['緣','縁']];
+const SUSPICIOUS_CHARACTERS = ['/', '?', '？', '□', '■', '〓', '\\ufffd'];
+const tableRows = [...document.querySelectorAll('tbody tr')];
+const field = (row, className) => row.querySelector('.' + className);
+let shiftHeld = false;
+let lastGroupIndex = null;
 function quoteCsv(value) { return '"' + String(value).replace(/"/g, '""') + '"'; }
+function isPreform(form) { return form.replace(/\\s/g, '').endsWith('前'); }
+function familySuggestion(name, form) {
+  const trimmed = name.trim();
+  if (!trimmed) return '';
+  if (isPreform(form)) return trimmed;
+  const boundary = trimmed.lastIndexOf(' ');
+  if (boundary > 0 && boundary < trimmed.length - 1) return trimmed.slice(boundary + 1);
+  const colon = trimmed.search(/[：:]/);
+  if (colon > 0) return trimmed.slice(0, colon).trim();
+  return '';
+}
+function looseKey(text) {
+  let normalized = text.normalize('NFKC').replace(/\\s/g, '');
+  for (const [variant, common] of KANJI_VARIANTS) normalized = normalized.split(variant).join(common);
+  return normalized;
+}
+function refreshSuggestion(row) {
+  const family = field(row, 'family');
+  if (family.dataset.manual === 'true') return;
+  family.value = familySuggestion(field(row, 'name').value, field(row, 'form').value);
+  family.classList.toggle('suggested', family.value !== '');
+}
+function setFamily(row, key) {
+  const family = field(row, 'family');
+  family.value = key;
+  family.dataset.manual = 'true';
+  family.classList.remove('suggested');
+}
+function validNumber(row) {
+  const number = field(row, 'monster-no').value.trim();
+  if (!/^\\d+$/.test(number) || Number(number) < 1 || Number(number) > 99999) return '';
+  return String(Number(number));
+}
+function refreshIssues() {
+  const numberCounts = new Map();
+  const familySpellings = new Map();
+  for (const row of tableRows) {
+    const number = validNumber(row);
+    if (number) numberCounts.set(number, (numberCounts.get(number) || 0) + 1);
+    const family = field(row, 'family').value.trim();
+    if (!family) continue;
+    const key = looseKey(family);
+    if (!familySpellings.has(key)) familySpellings.set(key, new Set());
+    familySpellings.get(key).add(family);
+  }
+  let flagged = 0;
+  for (const row of tableRows) {
+    const issues = [];
+    const number = validNumber(row);
+    if (!number) issues.push('Noを確認');
+    else if (numberCounts.get(number) > 1) issues.push('No重複');
+    const name = field(row, 'name').value.trim();
+    if (!name) issues.push('名前が空');
+    const oddCharacters = SUSPICIOUS_CHARACTERS.filter(character => name.includes(character));
+    if (oddCharacters.length) issues.push('誤読の疑い: ' + oddCharacters.join(' '));
+    if (!field(row, 'form').value.trim()) issues.push('形態が空');
+    const familyInput = field(row, 'family');
+    const family = familyInput.value.trim();
+    if (!family && familyInput.dataset.manual !== 'true') issues.push('キー未定（名前にスペースを入れるかキーを入力）');
+    if (family) {
+      const spellings = familySpellings.get(looseKey(family));
+      if (spellings.size > 1) issues.push('表記ゆれ: ' + [...spellings].join(' / '));
+    }
+    field(row, 'issues').textContent = issues.join('、');
+    row.classList.toggle('has-issues', issues.length > 0);
+    if (issues.length) flagged++;
+  }
+  document.getElementById('summary').textContent = '要確認 ' + flagged + '件 / 全' + tableRows.length + '件';
+}
+function syncSelectAll() {
+  const selectAll = document.getElementById('select-all');
+  const selectedCount = tableRows.filter(row => field(row, 'group-selected').checked).length;
+  selectAll.checked = selectedCount > 0 && selectedCount === tableRows.length;
+  selectAll.indeterminate = selectedCount > 0 && selectedCount < tableRows.length;
+}
 function selectedGroupRows() {
-  return [...document.querySelectorAll('tbody tr')].filter(row => row.querySelector('.group-selected').checked);
+  return tableRows.filter(row => field(row, 'group-selected').checked);
 }
 function applyFamilyKey(rows, key) {
   for (const row of rows) {
-    row.querySelector('.family').value = key;
-    row.querySelector('.group-selected').checked = false;
+    setFamily(row, key);
+    field(row, 'group-selected').checked = false;
   }
+  syncSelectAll();
+  refreshIssues();
   document.getElementById('group-message').textContent = rows.length + '件に「' + key + '」を設定しました。';
 }
+document.addEventListener('keydown', event => { if (event.key === 'Shift') shiftHeld = true; });
+document.addEventListener('keyup', event => { if (event.key === 'Shift') shiftHeld = false; });
+window.addEventListener('blur', () => { shiftHeld = false; });
+document.querySelector('tbody').addEventListener('input', event => {
+  const row = event.target.closest('tr');
+  if (!row) return;
+  if (event.target.classList.contains('family')) {
+    event.target.dataset.manual = 'true';
+    event.target.classList.remove('suggested');
+  } else if (event.target.classList.contains('name') || event.target.classList.contains('form')) {
+    refreshSuggestion(row);
+  }
+  refreshIssues();
+});
+document.querySelector('tbody').addEventListener('change', event => {
+  if (!event.target.classList.contains('group-selected')) return;
+  const index = tableRows.indexOf(event.target.closest('tr'));
+  if (shiftHeld && lastGroupIndex !== null) {
+    for (let current = Math.min(index, lastGroupIndex); current <= Math.max(index, lastGroupIndex); current++) {
+      field(tableRows[current], 'group-selected').checked = event.target.checked;
+    }
+  }
+  lastGroupIndex = index;
+  syncSelectAll();
+});
+document.getElementById('select-all').addEventListener('change', event => {
+  for (const row of tableRows) field(row, 'group-selected').checked = event.target.checked;
+  lastGroupIndex = null;
+});
+document.getElementById('confirm-clean').addEventListener('click', () => {
+  let confirmedCount = 0;
+  for (const row of tableRows) {
+    if (row.classList.contains('has-issues')) continue;
+    field(row, 'confirmed').checked = true;
+    confirmedCount++;
+  }
+  document.getElementById('message').textContent = confirmedCount + '件を確認済みにしました。黄色の行は個別に確認してください。';
+});
 document.getElementById('apply-group').addEventListener('click', () => {
   const selected = selectedGroupRows();
   const key = document.getElementById('group-key').value.trim();
@@ -405,7 +536,7 @@ document.getElementById('apply-preform').addEventListener('click', () => {
   const selected = selectedGroupRows();
   const message = document.getElementById('group-message');
   if (selected.length < 2) { message.textContent = '同じキャラの行を2件以上選んでください。'; return; }
-  const preforms = selected.filter(row => row.querySelector('.form').value.trim().replace(/\\s/g, '').endsWith('前'));
+  const preforms = selected.filter(row => isPreform(field(row, 'form').value));
   if (preforms.length !== 1) {
     message.textContent = '選択した行に前形態が1件だけ必要です。形態欄を確認するか、別のキーを入力してください。';
     return;
@@ -414,26 +545,13 @@ document.getElementById('apply-preform').addEventListener('click', () => {
   if (!key) { message.textContent = '前形態の名前を確認してください。'; return; }
   applyFamilyKey(selected, key);
 });
-document.getElementById('apply-name-suffix').addEventListener('click', () => {
-  const selected = selectedGroupRows();
-  const message = document.getElementById('group-message');
-  if (!selected.length) { message.textContent = 'キーを設定する行を選んでください。'; return; }
-  let applied = 0;
-  let unresolved = 0;
-  for (const row of selected) {
-    const name = row.querySelector('.name').value.trim();
-    const boundary = name.lastIndexOf(' ');
-    if (boundary <= 0 || boundary === name.length - 1) { unresolved++; continue; }
-    row.querySelector('.family').value = name.slice(boundary + 1).trim();
-    row.querySelector('.group-selected').checked = false;
-    applied++;
-  }
-  message.textContent = applied + '件に名前の後半を設定しました。' +
-    (unresolved ? unresolved + '件はスペースがないため変更せず、選択を残しました。' : '');
-});
 document.getElementById('download').addEventListener('click', () => {
   if (document.querySelector('.group-selected:checked')) {
-    document.getElementById('message').textContent = '「まとめる」の選択が残っています。共通キーを適用してからCSVを保存してください。';
+    document.getElementById('message').textContent = '「まとめる」の選択が残っています。共通キーを適用するか選択を外してからCSVを保存してください。';
+    return;
+  }
+  const flaggedConfirmed = tableRows.filter(row => field(row, 'confirmed').checked && row.classList.contains('has-issues')).length;
+  if (flaggedConfirmed && !window.confirm('黄色（要確認）のまま確認済みにした行が' + flaggedConfirmed + '件あります。このまま保存しますか？')) {
     return;
   }
   const records = [];
@@ -465,6 +583,8 @@ document.getElementById('download').addEventListener('click', () => {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   document.getElementById('message').textContent = records.length + '件のCSVを保存しました。';
 });
+tableRows.forEach(refreshSuggestion);
+refreshIssues();
 </script></body></html>"""
     with path.open("x", encoding="utf-8", newline="") as output:
         output.write(document.replace("FAILURE", failure_message).replace("ROWS", "".join(rows)))
