@@ -47,3 +47,8 @@ next-env.d.ts
 
 # 取り込みスクリプトの再開用の状態（個人の進捗なのでコミットしない）
 .crawl-state/
+
+# Android 図鑑取り込み用の Python 実行環境
+.venv/
+__pycache__/
+*.pyc
