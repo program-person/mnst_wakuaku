@@ -6,13 +6,19 @@
 
 const REFERENCE_WIDTH = 963;
 const FIRST_LEFT = 55;
-const FIRST_TOP = 553;
 const CELL_WIDTH = 142;
 const CELL_HEIGHT = 155;
 const COLUMN_PITCH = 175;
 const ROW_PITCH = 171.7;
 export const GRID_COLUMNS = 5;
 export const GRID_ROWS = 7;
+
+/** 上部に OS の通知領域がある端末では、ゲームの一覧がその分だけ下がる。 */
+const GRID_PROFILES = [
+  { aspect: 2992 / 1440, firstTop: 553 },
+  { aspect: 3200 / 1440, firstTop: 646 },
+] as const;
+const ASPECT_TOLERANCE = 0.03;
 
 /** アイコンとして保存する範囲は、図鑑No のラベルより上（カードの上から 78%） */
 const ICON_HEIGHT_RATIO = 0.78;
@@ -33,6 +39,17 @@ export type GridCell = {
   label: Box;
 };
 
+export function gridProfileFor(imageWidth: number, imageHeight: number) {
+  const aspect = imageHeight / imageWidth;
+  const profile = GRID_PROFILES.reduce((closest, candidate) =>
+    Math.abs(candidate.aspect - aspect) < Math.abs(closest.aspect - aspect) ? candidate : closest,
+  );
+  return {
+    firstTop: profile.firstTop,
+    supported: Number.isFinite(aspect) && Math.abs(aspect - profile.aspect) / profile.aspect <= ASPECT_TOLERANCE,
+  };
+}
+
 function roundBox(x: number, y: number, width: number, height: number): Box {
   return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
 }
@@ -40,11 +57,12 @@ function roundBox(x: number, y: number, width: number, height: number): Box {
 /** 画像の中に収まるマスだけを返す（下端がはみ出す段は除く） */
 export function gridCells(imageWidth: number, imageHeight: number): GridCell[] {
   const scale = imageWidth / REFERENCE_WIDTH;
+  const { firstTop } = gridProfileFor(imageWidth, imageHeight);
   const cells: GridCell[] = [];
   for (let row = 0; row < GRID_ROWS; row++) {
     for (let column = 0; column < GRID_COLUMNS; column++) {
       const left = (FIRST_LEFT + column * COLUMN_PITCH) * scale;
-      const top = (FIRST_TOP + row * ROW_PITCH) * scale;
+      const top = (firstTop + row * ROW_PITCH) * scale;
       const cellWidth = CELL_WIDTH * scale;
       const cellHeight = CELL_HEIGHT * scale;
 

@@ -9,12 +9,10 @@ import {
   type ScreenshotIconEntry,
 } from "@/app/icons/import/actions";
 import { averageBrightness, readMonsterNumber } from "@/lib/icon-import/digit-reader";
-import { gridCells, type Box } from "@/lib/icon-import/layout";
+import { duplicateIconKeys } from "@/lib/icon-import/deduplicate";
+import { gridCells, gridProfileFor, type Box } from "@/lib/icon-import/layout";
 import { COMMON_FORMS } from "@/lib/monst-forms";
 
-/** 位置合わせに使った端末の縦横比（1440×2992）。大きくずれるとマス目の位置が合わない */
-const REFERENCE_ASPECT = 2992 / 1440;
-const ASPECT_TOLERANCE = 0.03;
 const ICON_QUALITY = 0.9;
 /** 1回の送信にまとめる件数（サーバーの受信上限に収めるため） */
 const SAVE_CHUNK_SIZE = 30;
@@ -39,6 +37,17 @@ function parseNumber(text: string): number | null {
   if (normalized === "") return null;
   const value = Number(normalized);
   return Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function duplicateCellKeys(cells: CellDraft[]): Set<string> {
+  return duplicateIconKeys(
+    cells.map((cell) => ({
+      key: cell.key,
+      number: parseNumber(cell.numberText),
+      brightness: cell.brightness,
+      include: cell.include,
+    })),
+  );
 }
 
 function cropImageData(context: CanvasRenderingContext2D, box: Box): ImageData {
@@ -68,9 +77,8 @@ async function splitScreenshot(file: File, fileIndex: number): Promise<{ cells: 
   context.drawImage(bitmap, 0, 0);
   bitmap.close();
 
-  const aspect = canvas.height / canvas.width;
   const warning =
-    Math.abs(aspect - REFERENCE_ASPECT) / REFERENCE_ASPECT > ASPECT_TOLERANCE
+    !gridProfileFor(canvas.width, canvas.height).supported
       ? `${file.name}: 画面の縦横比が位置合わせした端末と違うため、アイコンの位置がずれている可能性があります`
       : null;
 
@@ -149,7 +157,10 @@ export function ScreenshotIconImporter() {
         added.push(...split);
       }
       previewUrls.current.push(...added.map((cell) => cell.previewUrl));
-      setCells((current) => [...current, ...added]);
+      const merged = [...cells, ...added];
+      const duplicates = duplicateCellKeys(merged);
+      setCells(merged.map((cell) => (duplicates.has(cell.key) ? { ...cell, include: false } : cell)));
+      if (duplicates.size > 0) setMessage(`同じ図鑑Noのアイコン ${duplicates.size} 件を除外しました。明るい画像を残しています`);
       setWarnings((current) => [...current, ...nextWarnings]);
       await refreshMatches(added);
     } catch (error) {
@@ -178,16 +189,22 @@ export function ScreenshotIconImporter() {
   }
 
   function handleSave() {
-    const targets = cells.filter(
+    const eligible = cells.filter(
       (cell) => cell.include && parseNumber(cell.numberText) !== null && (cell.match !== null || cell.name.trim() !== ""),
     );
+    const duplicateKeys = duplicateCellKeys(eligible);
+    const targets = eligible.filter((cell) => !duplicateKeys.has(cell.key));
     if (targets.length === 0) {
       setMessage("保存できるアイコンがありません。図鑑Noと、未登録のキャラには名前を入れてください");
       return;
     }
     setMessage(null);
     startSaving(async () => {
-      const allResults: SaveResult[] = [];
+      const allResults: SaveResult[] = [...duplicateKeys].map((key) => ({
+        key,
+        status: "skipped",
+        message: "同じ図鑑Noの明るい画像を優先して除外",
+      }));
       for (let offset = 0; offset < targets.length; offset += SAVE_CHUNK_SIZE) {
         const chunk = targets.slice(offset, offset + SAVE_CHUNK_SIZE);
         const formData = new FormData();
@@ -212,8 +229,10 @@ export function ScreenshotIconImporter() {
       const byKey = new Map(allResults.map((result) => [result.key, result]));
       setCells((current) => current.map((cell) => (byKey.has(cell.key) ? { ...cell, result: byKey.get(cell.key) ?? null } : cell)));
       const savedCount = allResults.filter((result) => result.status === "saved").length;
+      const numberedCount = allResults.filter((result) => result.status === "numbered").length;
+      const skippedCount = allResults.filter((result) => result.status === "skipped").length;
       const errorCount = allResults.filter((result) => result.status === "error").length;
-      setMessage(`保存 ${savedCount} 件、図鑑Noのみ記録 ${allResults.length - savedCount - errorCount} 件、エラー ${errorCount} 件`);
+      setMessage(`保存 ${savedCount} 件、図鑑Noのみ記録 ${numberedCount} 件、重複除外 ${skippedCount} 件、エラー ${errorCount} 件`);
       await refreshMatches(targets);
     });
   }

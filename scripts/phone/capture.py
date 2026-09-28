@@ -1,0 +1,570 @@
+"""Capture one visible Monster Dictionary grid with an Android phone over ADB.
+
+Only masked list images and cropped detail headers and form badges are written
+locally. The full screen stays in memory; crops go only to local Ollama.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import html
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+
+from PIL import Image, ImageChops, ImageDraw, ImageStat
+
+
+SCREEN_SIZE = (1440, 3200)
+COLUMN_CENTERS = (190, 452, 714, 976, 1238)
+ROW_CENTERS = (1065, 1322, 1579, 1836, 2093, 2350, 2607)
+CELLS_PER_SCREEN = len(COLUMN_CENTERS) * len(ROW_CENTERS)
+ACCOUNT_MASK_BOTTOM = 925
+LIST_CHECK_BOX = (0, 500, 1440, 900)
+DETAIL_HEADER_BOX = (250, 225, 1200, 380)
+FORM_BADGE_BOX = (1100, 220, 1440, 480)
+LIST_LABEL_TOP = 1147
+LIST_LABEL_BOTTOM = 1203
+LIST_LABEL_HALF_WIDTH = 125
+LIST_LABEL_MIN_BRIGHT_PIXELS = 1000
+LIST_LABEL_MAX_BRIGHT_PIXELS = 5000
+LIST_LABELS_REQUIRED = 4
+LABEL_BRIGHTNESS_THRESHOLD = 190
+HEADER_BRIGHTNESS_THRESHOLD = 200
+LIST_CHECK_THRESHOLD = 12.0
+DETAIL_WAIT_SECONDS = 0.8
+DETAIL_RETRIES = 5
+DETAIL_HEADER_WHITE_PIXELS = 500
+ADB_TIMEOUT_SECONDS = 25
+OLLAMA_TIMEOUT_SECONDS = 180
+OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
+DEFAULT_MODEL = "qwen3.5:9b"
+MAX_MONSTER_NUMBER = 99_999
+MAX_FORM_LENGTH = 20
+
+
+class CaptureError(RuntimeError):
+    """A recoverable capture problem that should stop device automation."""
+
+
+def adb_executable(explicit_path: str | None = None) -> str:
+    if explicit_path:
+        chosen = Path(explicit_path).expanduser()
+        if chosen.is_file():
+            return str(chosen)
+        raise CaptureError(f"--adb で指定した adb.exe が見つかりません: {chosen}")
+
+    bundled = Path(sys.executable).parent / "adb.exe"
+    if bundled.is_file():
+        return str(bundled)
+
+    installed = shutil.which("adb")
+    if installed:
+        return installed
+
+    sdk_roots = [
+        os.environ.get("ANDROID_SDK_ROOT"),
+        os.environ.get("ANDROID_HOME"),
+    ]
+    candidates = [Path(root) / "platform-tools" / "adb.exe" for root in sdk_roots if root]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Android" / "Sdk" / "platform-tools" / "adb.exe")
+    candidates.append(Path.home() / "AppData" / "Local" / "Android" / "Sdk" / "platform-tools" / "adb.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    raise CaptureError("adb が見つかりません。Android SDK Platform Tools の場所を --adb で指定してください")
+
+
+def run_adb(adb: str, *arguments: str) -> bytes:
+    try:
+        result = subprocess.run(
+            [adb, *arguments],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=ADB_TIMEOUT_SECONDS,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise CaptureError(f"ADB 操作に失敗しました: {error}") from error
+    return result.stdout
+
+
+def capture_screen(adb: str) -> Image.Image:
+    image_bytes = run_adb(adb, "exec-out", "screencap", "-p")
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            screen = image.convert("RGB")
+    except OSError as error:
+        raise CaptureError("ADB の画面画像を読み取れませんでした") from error
+    if screen.size != SCREEN_SIZE:
+        raise CaptureError(f"画面サイズ {screen.size} は未対応です。対応サイズ: {SCREEN_SIZE}")
+    return screen
+
+
+def ensure_game_in_foreground(adb: str) -> None:
+    activities = run_adb(adb, "shell", "dumpsys", "activity", "activities")
+    active_lines = [line for line in activities.splitlines() if b"topResumedActivity=" in line]
+    if not active_lines or b"jp.co.mixi.monsterstrike/" not in active_lines[-1]:
+        raise CaptureError("モンストが前面にありません。図鑑一覧を開いてください")
+
+
+def list_difference(baseline: Image.Image, current: Image.Image) -> float:
+    baseline_region = baseline.crop(LIST_CHECK_BOX).resize((144, 40))
+    current_region = current.crop(LIST_CHECK_BOX).resize((144, 40))
+    difference = ImageChops.difference(baseline_region, current_region)
+    return sum(ImageStat.Stat(difference).mean) / 3
+
+
+def detail_header_visible(screen: Image.Image) -> bool:
+    # ADB may capture the black transition frame before the game renders the header.
+    brightness = screen.crop(DETAIL_HEADER_BOX).convert("L").histogram()
+    return sum(brightness[HEADER_BRIGHTNESS_THRESHOLD:]) >= DETAIL_HEADER_WHITE_PIXELS
+
+
+def ensure_list_visible(screen: Image.Image) -> None:
+    # The aligned number labels distinguish the dictionary grid from a detail or menu screen.
+    label_brightness = [
+        sum(
+            screen.crop(
+                (center - LIST_LABEL_HALF_WIDTH, LIST_LABEL_TOP, center + LIST_LABEL_HALF_WIDTH, LIST_LABEL_BOTTOM)
+            ).convert("L").histogram()[LABEL_BRIGHTNESS_THRESHOLD:]
+        )
+        for center in COLUMN_CENTERS
+    ]
+    visible_labels = sum(
+        1 for count in label_brightness if LIST_LABEL_MIN_BRIGHT_PIXELS <= count <= LIST_LABEL_MAX_BRIGHT_PIXELS
+    )
+    if visible_labels < LIST_LABELS_REQUIRED:
+        raise CaptureError("図鑑一覧の先頭行を確認できません。No.順の一覧画面を開いてください")
+
+
+def wait_for_detail(adb: str, baseline: Image.Image) -> Image.Image:
+    for attempt in range(DETAIL_RETRIES):
+        time.sleep(DETAIL_WAIT_SECONDS if attempt == 0 else DETAIL_WAIT_SECONDS / 2)
+        screen = capture_screen(adb)
+        if list_difference(baseline, screen) > LIST_CHECK_THRESHOLD and detail_header_visible(screen):
+            return screen
+    raise CaptureError("詳細画面が開きませんでした。アイコンの位置かゲームの状態を確認してください")
+
+
+def return_to_list(adb: str, baseline: Image.Image) -> None:
+    run_adb(adb, "shell", "input", "keyevent", "KEYCODE_BACK")
+    for _ in range(DETAIL_RETRIES):
+        time.sleep(DETAIL_WAIT_SECONDS / 2)
+        if list_difference(baseline, capture_screen(adb)) <= LIST_CHECK_THRESHOLD:
+            return
+    raise CaptureError("一覧画面に戻れませんでした。スマホの画面を確認してください")
+
+
+def png_bytes(image: Image.Image) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def ask_ollama(image: Image.Image, model: str, prompt: str, max_tokens: int) -> dict[str, object]:
+    request_body = {
+        "model": model,
+        "prompt": prompt,
+        "images": [base64.b64encode(png_bytes(image)).decode("ascii")],
+        "stream": False,
+        "think": False,
+        "format": "json",
+        "options": {"temperature": 0, "num_predict": max_tokens},
+        "keep_alive": "5m",
+    }
+    request = urllib.request.Request(
+        OLLAMA_URL,
+        data=json.dumps(request_body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=OLLAMA_TIMEOUT_SECONDS) as response:
+            result = json.load(response)
+        recognized = json.loads(result["response"])
+    except (urllib.error.URLError, TimeoutError, ValueError, TypeError, KeyError) as error:
+        raise CaptureError(f"ローカル Ollama で文字を読めませんでした: {error}") from error
+
+    if not isinstance(recognized, dict):
+        raise CaptureError("ローカル Ollama の応答がJSONの項目形式ではありません")
+    return recognized
+
+
+def add_title_space(name: str, raw_title: object, raw_core_name: object) -> str:
+    if not isinstance(raw_title, str) or not isinstance(raw_core_name, str):
+        return name
+    title = re.sub(r"\s+", " ", raw_title).strip()
+    core_name = re.sub(r"\s+", " ", raw_core_name).strip()
+    if not title or not core_name:
+        return name
+    # A split is only a formatting suggestion; it must never change the OCR text itself.
+    if re.sub(r"\s+", "", title + core_name) != re.sub(r"\s+", "", name):
+        return name
+    return f"{title} {core_name}"
+
+
+def neighboring_name_suggestion(candidate: dict[str, object], candidates: list[dict[str, object]]) -> str | None:
+    name = candidate.get("name")
+    number = candidate.get("monster_no")
+    if not isinstance(name, str) or not isinstance(number, int) or " " in name:
+        return None
+    neighboring_names = [
+        other["name"].rsplit(" ", 1)[-1]
+        for other in candidates
+        if isinstance(other.get("monster_no"), int)
+        and abs(number - other["monster_no"]) == 1
+        and isinstance(other.get("name"), str)
+    ]
+    for core_name in sorted(neighboring_names, key=len, reverse=True):
+        title = name[: -len(core_name)] if core_name and name.endswith(core_name) else ""
+        if len(core_name) >= 3 and len(title) >= 2:
+            return f"{title} {core_name}"
+    return None
+
+
+def add_neighbor_spaces(candidates: list[dict[str, object]]) -> list[dict[str, object]]:
+    refined_candidates: list[dict[str, object]] = []
+    for candidate in candidates:
+        refined = dict(candidate)
+        suggestion = neighboring_name_suggestion(candidate, candidates)
+        if suggestion:
+            refined["original_name"] = refined["name"]
+            refined["name"] = suggestion
+        refined_candidates.append(refined)
+    return refined_candidates
+
+
+def read_header(header: Image.Image, model: str) -> tuple[int, str]:
+    recognized = ask_ollama(
+        header,
+        model,
+        "Read the monster number and the exact Japanese character name printed in this game header. "
+        "Return a JSON object with keys no, name, title, and core_name. "
+        "name is the complete printed name. title is the descriptive epithet before the core character name, "
+        "or an empty string if none. core_name is the character name without that epithet. "
+        "Split a title even when the printed text has no visible space at the boundary. "
+        "Keep every character and punctuation mark in the complete name. Do not infer from artwork or guess unreadable text.",
+        180,
+    )
+
+    raw_number = recognized.get("no")
+    raw_name = recognized.get("name")
+    normalized_number = unicodedata.normalize("NFKC", str(raw_number).strip())
+    normalized_number = re.sub(r"^No\.?\s*", "", normalized_number, flags=re.IGNORECASE)
+    if not normalized_number.isdecimal():
+        raise CaptureError(f"詳細画面の No を読めませんでした: {raw_number!r}")
+    monster_number = int(normalized_number)
+    if not 1 <= monster_number <= MAX_MONSTER_NUMBER:
+        raise CaptureError(f"詳細画面の No が範囲外です: {monster_number}")
+    name = re.sub(r"\s+", " ", raw_name).strip() if isinstance(raw_name, str) else ""
+    name = add_title_space(name, recognized.get("title"), recognized.get("core_name"))
+    return monster_number, name
+
+
+def read_form(badge: Image.Image, model: str) -> str:
+    recognized = ask_ollama(
+        badge,
+        model,
+        "Read only the Japanese evolution form label directly below the round character icon. "
+        "Return a JSON object with key form. Examples: 進化前, 獣神化・改. "
+        "If the label is unreadable, return an empty string. Do not infer from artwork.",
+        80,
+    )
+    raw_form = next(
+        (
+            value
+            for key in ("form", "text_content", "text")
+            if isinstance(value := recognized.get(key), str) and value.strip()
+        ),
+        "",
+    )
+    form = re.sub(r"\s+", "", raw_form).strip("「」『』\"'")
+    return form if len(form) <= MAX_FORM_LENGTH and form not in ("null", "不明", "読めない") else ""
+
+
+def save_image_new(path: Path, image: Image.Image) -> None:
+    with path.open("xb") as output:
+        image.save(output, format="PNG")
+
+
+def masked_list(screen: Image.Image) -> Image.Image:
+    masked = screen.copy()
+    ImageDraw.Draw(masked).rectangle((0, 0, masked.width, ACCOUNT_MASK_BOTTOM), fill="black")
+    return masked
+
+
+def create_output_directory() -> Path:
+    root = Path(__file__).resolve().parents[2] / ".crawl-state" / "phone-import"
+    root.mkdir(parents=True, exist_ok=True)
+    directory = root / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    directory.mkdir(exist_ok=False)
+    return directory
+
+
+def append_candidate(path: Path, candidate: dict[str, object]) -> None:
+    with path.open("a", encoding="utf-8", newline="") as output:
+        output.write(json.dumps(candidate, ensure_ascii=False) + "\n")
+
+
+def save_candidates_new(path: Path, candidates: list[dict[str, object]]) -> None:
+    with path.open("x", encoding="utf-8", newline="") as output:
+        for candidate in candidates:
+            output.write(json.dumps(candidate, ensure_ascii=False) + "\n")
+
+
+def render_review(path: Path, candidates: list[dict[str, object]], failure: str | None) -> None:
+    rows: list[str] = []
+    for candidate in candidates:
+        image_path = path.parent / str(candidate["header_image"])
+        image_data = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        form_image_name = candidate.get("form_image")
+        form_preview = ""
+        if form_image_name:
+            form_image_data = base64.b64encode((path.parent / str(form_image_name)).read_bytes()).decode("ascii")
+            form_preview = f"<img src='data:image/png;base64,{form_image_data}' alt='右上の形態表示'>"
+        cell_number = int(candidate["cell"])
+        monster_number = html.escape(str(candidate.get("monster_no", "")), quote=True)
+        name = html.escape(str(candidate.get("name", "")), quote=True)
+        original_name = candidate.get("original_name")
+        original_note = (
+            f"<small class='original-name'>変更前: {html.escape(original_name)}</small>"
+            if isinstance(original_name, str) and original_name != candidate.get("name") else ""
+        )
+        form = html.escape(str(candidate.get("form", "")), quote=True)
+        rows.append(
+            "<tr>"
+            f"<td>{cell_number}</td>"
+            f"<td><img src='data:image/png;base64,{image_data}' alt='詳細画面上部'></td>"
+            f"<td><input class='monster-no' type='number' min='1' max='{MAX_MONSTER_NUMBER}' value='{monster_number}'></td>"
+            f"<td><input class='name' value='{name}'>{original_note}</td>"
+            f"<td>{form_preview}</td>"
+            f"<td><input class='form' value='{form}' placeholder='例: 獣神化・改'></td>"
+            f"<td><label class='checkbox-target'><input class='group-selected' type='checkbox' aria-label='{cell_number}番を同キャラ候補に選択'><span>選択</span></label></td>"
+            "<td><input class='family' placeholder='空欄なら既存値／名前を使用'></td>"
+            f"<td><label class='checkbox-target'><input class='confirmed' type='checkbox' aria-label='{cell_number}番を確認済みにする'><span>確認</span></label></td>"
+            "</tr>"
+        )
+    failure_message = f"<p class='failure'>途中で停止: {html.escape(failure)}</p>" if failure else ""
+    document = """<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><title>図鑑の名前を確認</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:1400px;margin:2rem auto;padding:0 1rem;color:#222}
+p{line-height:1.6}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:.5rem;vertical-align:middle}
+th{background:#f4f4f4}td img{width:min(470px,40vw);height:auto}td img[alt='右上の形態表示']{width:220px}input{font:inherit;box-sizing:border-box;max-width:100%}
+input.name,input.family{width:17rem}.failure{color:#a00}button{font:inherit;padding:.6rem 1rem;margin:1rem 0}
+.original-name{display:block;color:#666;margin-top:.3rem}
+.group-tools{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;margin:1rem 0}.group-tools input{width:17rem;padding:.4rem}
+.checkbox-target{display:inline-flex;align-items:center;justify-content:center;gap:.35rem;min-width:64px;min-height:48px;cursor:pointer}
+.checkbox-target input{width:26px;height:26px;accent-color:#2563eb;cursor:pointer}.checkbox-target span{font-size:.85rem}
+tbody tr:has(.group-selected:checked){background:#eff6ff}
+</style></head><body><h1>図鑑の名前を確認</h1>
+<p>画像を見て No・名前・形態の候補を確認し、正しい行だけ「確認済み」を選んでください。同キャラキーは空欄なら既存値を残し、新規登録なら名前を使います。既存キャラの名前と形態は CSV 取り込みで更新されます。</p>
+FAILURE
+<p>キーを設定する行を「まとめる」で選びます。前形態（獣神化前など）が1件あれば、その名前を共通キーにできます。前形態がない行は、名前の最後の半角スペースより後ろを行ごとのキーにできます。ここでは行は合体せず、同キャラキーを揃えます。実の被り判定はアプリの設定に従います。</p>
+<div class="group-tools"><button id="apply-preform" type="button">前形態の名前でまとめる</button><button id="apply-name-suffix" type="button">スペース後の名前をキーに設定</button><label for="group-key">別のキーを使う</label><input id="group-key" placeholder="例: 三日月宗近"><button id="apply-group" type="button">入力キーで設定</button></div>
+<p id="group-message" role="status"></p>
+<table><thead><tr><th>マス</th><th>詳細画面上部</th><th>図鑑No</th><th>名前</th><th>右上表示</th><th>形態候補</th><th>まとめる</th><th>同キャラキー</th><th>確認済み</th></tr></thead>
+<tbody>ROWS</tbody></table>
+<button id="download" type="button">確認済みのCSVを保存</button>
+<p id="message" role="status"></p>
+<script>
+function quoteCsv(value) { return '"' + String(value).replace(/"/g, '""') + '"'; }
+function selectedGroupRows() {
+  return [...document.querySelectorAll('tbody tr')].filter(row => row.querySelector('.group-selected').checked);
+}
+function applyFamilyKey(rows, key) {
+  for (const row of rows) {
+    row.querySelector('.family').value = key;
+    row.querySelector('.group-selected').checked = false;
+  }
+  document.getElementById('group-message').textContent = rows.length + '件に「' + key + '」を設定しました。';
+}
+document.getElementById('apply-group').addEventListener('click', () => {
+  const selected = selectedGroupRows();
+  const key = document.getElementById('group-key').value.trim();
+  const message = document.getElementById('group-message');
+  if (selected.length < 1) { message.textContent = 'キーを設定する行を選んでください。'; return; }
+  if (!key) { message.textContent = '共通の同キャラキーを入力してください。'; return; }
+  applyFamilyKey(selected, key);
+  document.getElementById('group-key').value = '';
+});
+document.getElementById('apply-preform').addEventListener('click', () => {
+  const selected = selectedGroupRows();
+  const message = document.getElementById('group-message');
+  if (selected.length < 2) { message.textContent = '同じキャラの行を2件以上選んでください。'; return; }
+  const preforms = selected.filter(row => row.querySelector('.form').value.trim().replace(/\\s/g, '').endsWith('前'));
+  if (preforms.length !== 1) {
+    message.textContent = '選択した行に前形態が1件だけ必要です。形態欄を確認するか、別のキーを入力してください。';
+    return;
+  }
+  const key = preforms[0].querySelector('.name').value.trim();
+  if (!key) { message.textContent = '前形態の名前を確認してください。'; return; }
+  applyFamilyKey(selected, key);
+});
+document.getElementById('apply-name-suffix').addEventListener('click', () => {
+  const selected = selectedGroupRows();
+  const message = document.getElementById('group-message');
+  if (!selected.length) { message.textContent = 'キーを設定する行を選んでください。'; return; }
+  let applied = 0;
+  let unresolved = 0;
+  for (const row of selected) {
+    const name = row.querySelector('.name').value.trim();
+    const boundary = name.lastIndexOf(' ');
+    if (boundary <= 0 || boundary === name.length - 1) { unresolved++; continue; }
+    row.querySelector('.family').value = name.slice(boundary + 1).trim();
+    row.querySelector('.group-selected').checked = false;
+    applied++;
+  }
+  message.textContent = applied + '件に名前の後半を設定しました。' +
+    (unresolved ? unresolved + '件はスペースがないため変更せず、選択を残しました。' : '');
+});
+document.getElementById('download').addEventListener('click', () => {
+  if (document.querySelector('.group-selected:checked')) {
+    document.getElementById('message').textContent = '「まとめる」の選択が残っています。共通キーを適用してからCSVを保存してください。';
+    return;
+  }
+  const records = [];
+  const seenNumbers = new Set();
+  for (const row of document.querySelectorAll('tbody tr')) {
+    if (!row.querySelector('.confirmed').checked) continue;
+    const number = row.querySelector('.monster-no').value.trim();
+    const name = row.querySelector('.name').value.trim();
+    const form = row.querySelector('.form').value.trim();
+    const family = row.querySelector('.family').value.trim();
+    if (!/^\\d+$/.test(number) || Number(number) < 1 || Number(number) > 99999 || !name) {
+      document.getElementById('message').textContent = '確認済み行の図鑑No・名前を確認してください。';
+      return;
+    }
+    const normalizedNumber = String(Number(number));
+    if (seenNumbers.has(normalizedNumber)) {
+      document.getElementById('message').textContent = 'No.' + normalizedNumber + ' が重複しています。誤読を直すか片方の確認を外してください。';
+      return;
+    }
+    seenNumbers.add(normalizedNumber);
+    records.push([number, name, form, family].map(quoteCsv).join(','));
+  }
+  if (!records.length) { document.getElementById('message').textContent = '確認済みの行がありません。'; return; }
+  const csv = '\\ufeffmonster_no,name,form,family_key\\r\\n' + records.join('\\r\\n') + '\\r\\n';
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([csv], {type:'text/csv;charset=utf-8'}));
+  link.download = 'characters-reviewed.csv';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  document.getElementById('message').textContent = records.length + '件のCSVを保存しました。';
+});
+</script></body></html>"""
+    with path.open("x", encoding="utf-8", newline="") as output:
+        output.write(document.replace("FAILURE", failure_message).replace("ROWS", "".join(rows)))
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--start-cell", type=int, default=1, help="画面内の開始マス。左上が1、右下が35")
+    parser.add_argument("--count", type=int, default=CELLS_PER_SCREEN, help="読むマスの数。画面内で最大35")
+    parser.add_argument("--order", choices=("desc", "asc"), default="desc", help="図鑑のNo順。既定は降順(desc)")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help="ローカル Ollama の画像対応モデル")
+    parser.add_argument("--adb", help="adb.exe のフルパス。自動検出できない場合に指定")
+    arguments = parser.parse_args()
+    if not 1 <= arguments.start_cell <= CELLS_PER_SCREEN:
+        parser.error("--start-cell は 1〜35 で指定してください")
+    if arguments.count < 1 or arguments.start_cell + arguments.count - 1 > CELLS_PER_SCREEN:
+        parser.error("--count は画面内の残りのマス数以下にしてください")
+    return arguments
+
+
+def ensure_number_order(monster_number: int, previous_number: int | None, order: str) -> None:
+    if previous_number is None:
+        return
+    if (order == "desc" and monster_number < previous_number) or (
+        order == "asc" and monster_number > previous_number
+    ):
+        return
+    direction = "小さく" if order == "desc" else "大きく"
+    raise CaptureError(
+        f"No.{monster_number} が前の No.{previous_number} より{direction}なっていません。"
+        "表示順、誤読、タップ位置を確認してください"
+    )
+
+
+def main() -> int:
+    arguments = parse_arguments()
+    try:
+        adb = adb_executable(arguments.adb)
+        if run_adb(adb, "get-state").strip() != b"device":
+            raise CaptureError("ADB の接続を確認してください")
+        ensure_game_in_foreground(adb)
+        baseline = capture_screen(adb)
+        ensure_list_visible(baseline)
+        output_directory = create_output_directory()
+        save_image_new(output_directory / "list.png", masked_list(baseline))
+    except CaptureError as error:
+        print(f"開始できません: {error}", file=sys.stderr)
+        return 1
+
+    candidates: list[dict[str, object]] = []
+    failure: str | None = None
+    previous_number: int | None = None
+    try:
+        for cell_number in range(arguments.start_cell, arguments.start_cell + arguments.count):
+            row, column = divmod(cell_number - 1, len(COLUMN_CENTERS))
+            print(f"{cell_number}/35: 詳細画面を開きます", flush=True)
+            run_adb(adb, "shell", "input", "tap", str(COLUMN_CENTERS[column]), str(ROW_CENTERS[row]))
+            opened_detail = False
+            try:
+                detail = wait_for_detail(adb, baseline)
+                opened_detail = True
+                header = detail.crop(DETAIL_HEADER_BOX)
+                badge = detail.crop(FORM_BADGE_BOX)
+                header_file = f"header-{cell_number:02d}.png"
+                badge_file = f"form-{cell_number:02d}.png"
+                save_image_new(output_directory / header_file, header)
+                save_image_new(output_directory / badge_file, badge)
+                candidate: dict[str, object] = {
+                    "cell": cell_number,
+                    "monster_no": "",
+                    "name": "",
+                    "form": "",
+                    "header_image": header_file,
+                    "form_image": badge_file,
+                }
+                try:
+                    monster_number, name = read_header(header, arguments.model)
+                    candidate["monster_no"] = monster_number
+                    candidate["name"] = name
+                    candidate["form"] = read_form(badge, arguments.model)
+                finally:
+                    candidates.append(candidate)
+                    append_candidate(output_directory / "candidates.jsonl", candidate)
+                ensure_number_order(monster_number, previous_number, arguments.order)
+                previous_number = monster_number
+                print(f"  No.{monster_number}: {name or '名前待ち'} / {candidate['form'] or '形態待ち'}", flush=True)
+            finally:
+                if opened_detail:
+                    return_to_list(adb, baseline)
+    except (CaptureError, KeyboardInterrupt) as error:
+        failure = "ユーザー操作で中断" if isinstance(error, KeyboardInterrupt) else str(error)
+        print(f"停止: {failure}", file=sys.stderr)
+
+    review_candidates = add_neighbor_spaces(candidates)
+    save_candidates_new(output_directory / "candidates-suggested.jsonl", review_candidates)
+    render_review(output_directory / "review.html", review_candidates, failure)
+    print(f"一覧画像: {output_directory / 'list.png'}")
+    print(f"確認画面: {output_directory / 'review.html'}")
+    return 1 if failure else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

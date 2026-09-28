@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { canonicalizeFormLabel } from "@/lib/monst-forms";
+import { sameBlobContent } from "@/lib/icon-import/deduplicate";
 import { createClient } from "@/lib/supabase/server";
 
 const ICON_BUCKET = "character-icons";
@@ -79,13 +80,14 @@ type CharacterRow = {
   id: number;
   name: string;
   monster_no: number | null;
+  icon_path: string | null;
   icon_source: string | null;
   icon_brightness: number | null;
 };
 
 type Client = Awaited<ReturnType<typeof createClient>>;
 
-const CHARACTER_COLUMNS = "id, name, monster_no, icon_source, icon_brightness";
+const CHARACTER_COLUMNS = "id, name, monster_no, icon_path, icon_source, icon_brightness";
 
 /**
  * 付ける先のキャラを決める。
@@ -214,6 +216,18 @@ export async function saveScreenshotIcons(formData: FormData): Promise<SaveResul
     if (!(file instanceof File) || file.size === 0 || file.size > MAX_ICON_BYTES || file.type !== ICON_CONTENT_TYPE) {
       results.push({ key: entry.key, status: "error", message: "アイコン画像が不正です", characterName: character.name });
       continue;
+    }
+
+    if (character.icon_source === "screenshot" && character.icon_path && character.icon_brightness === entry.brightness) {
+      try {
+        const { data: existingImage, error: downloadError } = await supabase.storage.from(ICON_BUCKET).download(character.icon_path);
+        if (!downloadError && existingImage && await sameBlobContent(existingImage, file)) {
+          results.push({ key: entry.key, status: "skipped", message: "同じアイコンが登録済みです", characterName: character.name });
+          continue;
+        }
+      } catch {
+        // 比較だけに失敗した場合は、既存の保存処理に任せる。
+      }
     }
 
     // 保存先は毎回別名にする。表示側はこのパスを URL に含めるので、差し替えるとブラウザのキャッシュが切り替わる。
