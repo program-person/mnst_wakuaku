@@ -1,4 +1,4 @@
-"""Capture one visible Monster Dictionary grid with an Android phone over ADB.
+"""Capture the Monster Dictionary grid with an Android phone over ADB, scrolling until the end.
 
 Only masked list images and cropped detail headers and form badges are written
 locally. The full screen stays in memory; crops go only to local Ollama.
@@ -28,18 +28,43 @@ from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 SCREEN_SIZE = (1440, 3200)
 COLUMN_CENTERS = (190, 452, 714, 976, 1238)
-ROW_CENTERS = (1065, 1322, 1579, 1836, 2093, 2350, 2607)
-CELLS_PER_SCREEN = len(COLUMN_CENTERS) * len(ROW_CENTERS)
+GRID_ROWS = 7
+CELLS_PER_SCREEN = len(COLUMN_CENTERS) * GRID_ROWS
 ACCOUNT_MASK_BOTTOM = 925
 LIST_CHECK_BOX = (0, 500, 1440, 900)
 DETAIL_HEADER_BOX = (250, 225, 1200, 380)
 FORM_BADGE_BOX = (1100, 220, 1440, 480)
-LIST_LABEL_TOP = 1147
-LIST_LABEL_BOTTOM = 1203
+# Measured on the 1440x3200 phone with the first row aligned under the search bar.
+FIRST_LABEL_TOP = 1158
+ROW_PITCH = 256.5
+LIST_VIEW_TOP = 930
+LIST_VIEW_BOTTOM = 2760
+ICON_ABOVE_LABEL = 185
+LABEL_BLOCK_HEIGHT = 45
+TAP_ABOVE_LABEL = 120
+# The "owned/total" counter floats over the bottom-right cells and hides their labels.
+COUNTER_BOX = (880, 2630, 1360, 2745)
 LIST_LABEL_HALF_WIDTH = 125
 LIST_LABEL_MIN_BRIGHT_PIXELS = 1000
 LIST_LABEL_MAX_BRIGHT_PIXELS = 5000
-LIST_LABELS_REQUIRED = 4
+LABEL_BAND_MIN_MEAN = 40
+LABEL_BAND_SMOOTHING = 3
+LABEL_BAND_MIN_HEIGHT = 28
+LABEL_TEXT_HEIGHT = 36
+LABEL_ROWS_REQUIRED = 2
+ROW_RESIDUAL_TOLERANCE = 6
+ROW_MATCH_MAX_DIFFERENCE = 16.0
+ROW_MATCH_MIN_MARGIN = 12.0
+ROW_MATCH_NUDGE = 3
+STILL_DIFFERENCE = 3.0
+STILL_RETRIES = 6
+RETURN_GRID_DIFFERENCE = 4.0
+DRAG_X = 583
+DRAG_START_Y = 2700
+DRAG_STEPS = 30
+DRAG_HOLD_SECONDS = 0.6
+NO_MOVEMENT_OFFSET_TOLERANCE = 2
+SCROLL_ATTEMPTS = 2
 LABEL_BRIGHTNESS_THRESHOLD = 190
 HEADER_BRIGHTNESS_THRESHOLD = 200
 LIST_CHECK_THRESHOLD = 12.0
@@ -134,21 +159,157 @@ def detail_header_visible(screen: Image.Image) -> bool:
     return sum(brightness[HEADER_BRIGHTNESS_THRESHOLD:]) >= DETAIL_HEADER_WHITE_PIXELS
 
 
-def ensure_list_visible(screen: Image.Image) -> None:
-    # The aligned number labels distinguish the dictionary grid from a detail or menu screen.
-    label_brightness = [
-        sum(
-            screen.crop(
-                (center - LIST_LABEL_HALF_WIDTH, LIST_LABEL_TOP, center + LIST_LABEL_HALF_WIDTH, LIST_LABEL_BOTTOM)
-            ).convert("L").histogram()[LABEL_BRIGHTNESS_THRESHOLD:]
+def label_band_tops(screen: Image.Image) -> list[int]:
+    """Return the top y of each "No.xxxx" text band, found in the three left columns."""
+    bright = screen.convert("L").point(lambda value: 255 if value >= LABEL_BRIGHTNESS_THRESHOLD else 0)
+    band_width = LIST_LABEL_HALF_WIDTH * 2
+    height = LIST_VIEW_BOTTOM - LIST_VIEW_TOP
+    # The counter badge covers the right columns, so only the left three are measured.
+    strip = Image.new("L", (band_width * 3, height))
+    for index, center in enumerate(COLUMN_CENTERS[:3]):
+        strip.paste(
+            bright.crop((center - LIST_LABEL_HALF_WIDTH, LIST_VIEW_TOP, center + LIST_LABEL_HALF_WIDTH, LIST_VIEW_BOTTOM)),
+            (index * band_width, 0),
         )
-        for center in COLUMN_CENTERS
+    raw_means = list(strip.resize((1, height), Image.Resampling.BOX).get_flattened_data())
+    # Font strokes make single scanlines flicker below the threshold, so smooth over a few lines first.
+    row_means = [
+        sum(raw_means[max(0, position - LABEL_BAND_SMOOTHING) : position + LABEL_BAND_SMOOTHING + 1])
+        / len(raw_means[max(0, position - LABEL_BAND_SMOOTHING) : position + LABEL_BAND_SMOOTHING + 1])
+        for position in range(height)
     ]
-    visible_labels = sum(
-        1 for count in label_brightness if LIST_LABEL_MIN_BRIGHT_PIXELS <= count <= LIST_LABEL_MAX_BRIGHT_PIXELS
+    # A bright icon bottom can run straight into the label, so the band's lower edge is used: below every
+    # label there is a dark gap before the next row. The implied top is returned for the row geometry.
+    tops: list[int] = []
+    band_start: int | None = None
+    for position, mean in enumerate([*row_means, 0]):
+        if mean >= LABEL_BAND_MIN_MEAN and band_start is None:
+            band_start = position
+        elif mean < LABEL_BAND_MIN_MEAN and band_start is not None:
+            if position - band_start >= LABEL_BAND_MIN_HEIGHT:
+                tops.append(LIST_VIEW_TOP + position - LABEL_TEXT_HEIGHT)
+            band_start = None
+    return tops
+
+
+def grid_offset(screen: Image.Image) -> int:
+    """How far the grid sits below its aligned position, in (-pitch/2, pitch/2]."""
+    residuals = [
+        top - (FIRST_LABEL_TOP + ROW_PITCH * round((top - FIRST_LABEL_TOP) / ROW_PITCH))
+        for top in label_band_tops(screen)
+    ]
+    # A bright stripe inside an icon can pass as a band, so take the largest group of bands on one pitch.
+    best_group: list[float] = []
+    for reference in residuals:
+        unwrapped = [residual - ROW_PITCH * round((residual - reference) / ROW_PITCH) for residual in residuals]
+        group = sorted(residual for residual in unwrapped if abs(residual - reference) <= ROW_RESIDUAL_TOLERANCE)
+        if len(group) > len(best_group):
+            best_group = group
+    if len(best_group) < LABEL_ROWS_REQUIRED or len(best_group) * 2 <= len(residuals):
+        raise CaptureError("図鑑一覧の段を確認できません。No.順の一覧画面を開いてください")
+    median = best_group[len(best_group) // 2]
+    offset = median - ROW_PITCH * round(median / ROW_PITCH)
+    if offset <= -ROW_PITCH / 2:
+        offset += ROW_PITCH
+    return round(offset)
+
+
+def label_top(row: int, offset: int) -> int:
+    return round(FIRST_LABEL_TOP + ROW_PITCH * (row - 1) + offset)
+
+
+def visible_rows(offset: int) -> list[int]:
+    # Only rows whose icon and label are both inside the list view are read or imported.
+    return [
+        row
+        for row in range(1, GRID_ROWS + 1)
+        if label_top(row, offset) - ICON_ABOVE_LABEL >= LIST_VIEW_TOP
+        and label_top(row, offset) + LABEL_BLOCK_HEIGHT <= LIST_VIEW_BOTTOM
+    ]
+
+
+def label_box(row: int, column: int, offset: int) -> tuple[int, int, int, int]:
+    top = label_top(row, offset)
+    center = COLUMN_CENTERS[column]
+    return (center - LIST_LABEL_HALF_WIDTH, top - 11, center + LIST_LABEL_HALF_WIDTH, top + LABEL_BLOCK_HEIGHT)
+
+
+def under_counter(row: int, column: int, offset: int) -> bool:
+    left, top, right, bottom = label_box(row, column, offset)
+    return left < COUNTER_BOX[2] and right > COUNTER_BOX[0] and top < COUNTER_BOX[3] and bottom > COUNTER_BOX[1]
+
+
+def has_label(screen: Image.Image, row: int, column: int, offset: int) -> bool:
+    bright_pixels = sum(screen.crop(label_box(row, column, offset)).convert("L").histogram()[LABEL_BRIGHTNESS_THRESHOLD:])
+    return LIST_LABEL_MIN_BRIGHT_PIXELS <= bright_pixels <= LIST_LABEL_MAX_BRIGHT_PIXELS
+
+
+def row_signature(screen: Image.Image, row: int, offset: int, nudge: int = 0) -> Image.Image:
+    # Left three icons and labels; the right two can be hidden by the counter badge.
+    top = label_top(row, offset) + nudge
+    return screen.crop((60, top - ICON_ABOVE_LABEL, 830, top + 40)).convert("L").resize((154, 45))
+
+
+def row_difference(signature: Image.Image, screen: Image.Image, row: int, offset: int) -> float:
+    # The measured offset can be a pixel or two off, so compare at the best of a few nearby positions.
+    return min(
+        image_difference(signature, row_signature(screen, row, offset, nudge))
+        for nudge in range(-ROW_MATCH_NUDGE, ROW_MATCH_NUDGE + 1)
     )
-    if visible_labels < LIST_LABELS_REQUIRED:
-        raise CaptureError("図鑑一覧の先頭行を確認できません。No.順の一覧画面を開いてください")
+
+
+def image_difference(first: Image.Image, second: Image.Image) -> float:
+    return ImageStat.Stat(ImageChops.difference(first, second)).mean[0]
+
+
+def find_row(screen: Image.Image, offset: int, signature: Image.Image) -> int | None:
+    """Return the only visible row that matches the signature, or None if none or several do."""
+    differences = sorted((row_difference(signature, screen, row, offset), row) for row in visible_rows(offset))
+    if not differences or differences[0][0] > ROW_MATCH_MAX_DIFFERENCE:
+        return None
+    if len(differences) > 1 and differences[1][0] - differences[0][0] < ROW_MATCH_MIN_MARGIN:
+        return None
+    return differences[0][1]
+
+
+def grid_region(screen: Image.Image) -> Image.Image:
+    return screen.crop((0, LIST_VIEW_TOP, SCREEN_SIZE[0], COUNTER_BOX[1])).convert("L").resize((180, 212))
+
+
+def wait_until_still(adb: str) -> Image.Image:
+    previous = capture_screen(adb)
+    for _ in range(STILL_RETRIES):
+        time.sleep(DETAIL_WAIT_SECONDS / 2)
+        current = capture_screen(adb)
+        if image_difference(grid_region(previous), grid_region(current)) <= STILL_DIFFERENCE:
+            return current
+        previous = current
+    raise CaptureError("スクロール後に一覧が止まりませんでした。スマホの画面を確認してください")
+
+
+def drag_list_up(adb: str, distance: int) -> None:
+    # Pausing before lifting the finger removes the fling, so the list moves exactly by the drag distance.
+    commands = [f"input motionevent DOWN {DRAG_X} {DRAG_START_Y}"]
+    commands += [
+        f"input motionevent MOVE {DRAG_X} {round(DRAG_START_Y - distance * step / DRAG_STEPS)}"
+        for step in range(1, DRAG_STEPS + 1)
+    ]
+    commands += [f"sleep {DRAG_HOLD_SECONDS}", f"input motionevent UP {DRAG_X} {DRAG_START_Y - distance}"]
+    run_adb(adb, "shell", "; ".join(commands))
+
+
+def aligned_list_image(screen: Image.Image, offset: int, rows: list[int]) -> Image.Image:
+    """Shift the list so the icon importer's fixed grid fits, and black out anything not fully visible."""
+    masked = screen.copy()
+    ImageDraw.Draw(masked).rectangle((0, 0, masked.width, ACCOUNT_MASK_BOTTOM), fill="black")
+    aligned = Image.new("RGB", masked.size, "black")
+    aligned.paste(masked, (0, -offset))
+    draw = ImageDraw.Draw(aligned)
+    for row in range(1, GRID_ROWS + 1):
+        if row not in rows:
+            top = label_top(row, 0)
+            draw.rectangle((0, top - ICON_ABOVE_LABEL - 10, aligned.width, top + LABEL_BLOCK_HEIGHT + 10), fill="black")
+    return aligned
 
 
 def wait_for_detail(adb: str, baseline: Image.Image) -> Image.Image:
@@ -164,9 +325,14 @@ def return_to_list(adb: str, baseline: Image.Image) -> None:
     run_adb(adb, "shell", "input", "keyevent", "KEYCODE_BACK")
     for _ in range(DETAIL_RETRIES):
         time.sleep(DETAIL_WAIT_SECONDS / 2)
-        if list_difference(baseline, capture_screen(adb)) <= LIST_CHECK_THRESHOLD:
+        screen = capture_screen(adb)
+        # The grid must also be where it was, or the next taps would hit different cells.
+        if (
+            list_difference(baseline, screen) <= LIST_CHECK_THRESHOLD
+            and image_difference(grid_region(baseline), grid_region(screen)) <= RETURN_GRID_DIFFERENCE
+        ):
             return
-    raise CaptureError("一覧画面に戻れませんでした。スマホの画面を確認してください")
+    raise CaptureError("一覧画面に同じ位置で戻れませんでした。スマホの画面を確認してください")
 
 
 def png_bytes(image: Image.Image) -> bytes:
@@ -300,12 +466,6 @@ def save_image_new(path: Path, image: Image.Image) -> None:
         image.save(output, format="PNG")
 
 
-def masked_list(screen: Image.Image) -> Image.Image:
-    masked = screen.copy()
-    ImageDraw.Draw(masked).rectangle((0, 0, masked.width, ACCOUNT_MASK_BOTTOM), fill="black")
-    return masked
-
-
 def create_output_directory() -> Path:
     root = Path(__file__).resolve().parents[2] / ".crawl-state" / "phone-import"
     root.mkdir(parents=True, exist_ok=True)
@@ -335,7 +495,8 @@ def render_review(path: Path, candidates: list[dict[str, object]], failure: str 
         if form_image_name:
             form_image_data = base64.b64encode((path.parent / str(form_image_name)).read_bytes()).decode("ascii")
             form_preview = f"<img src='data:image/png;base64,{form_image_data}' alt='右上の形態表示'>"
-        cell_number = int(candidate["cell"])
+        screen_number = candidate.get("screen")
+        cell_number = f"{int(screen_number)}-{int(candidate['cell'])}" if screen_number else str(int(candidate["cell"]))
         monster_number = html.escape(str(candidate.get("monster_no", "")), quote=True)
         name = html.escape(str(candidate.get("name", "")), quote=True)
         original_name = candidate.get("original_name")
@@ -592,17 +753,103 @@ refreshIssues();
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--start-cell", type=int, default=1, help="画面内の開始マス。左上が1、右下が35")
-    parser.add_argument("--count", type=int, default=CELLS_PER_SCREEN, help="読むマスの数。画面内で最大35")
+    parser.add_argument("--start-cell", type=int, default=1, help="最初の画面の開始マス。左上が1、右下が35")
+    parser.add_argument("--count", type=int, help="読むマスの合計数の上限。省略すると制限なし")
+    parser.add_argument("--screens", type=int, help="読む画面数の上限。1なら自動スクロールしない。省略すると一覧の終わりまで")
+    parser.add_argument("--until-no", type=int, help="この No を越えたら止める（降順ならこれより小さい No で終了）。その No 自体は読む")
     parser.add_argument("--order", choices=("desc", "asc"), default="desc", help="図鑑のNo順。既定は降順(desc)")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="ローカル Ollama の画像対応モデル")
     parser.add_argument("--adb", help="adb.exe のフルパス。自動検出できない場合に指定")
     arguments = parser.parse_args()
     if not 1 <= arguments.start_cell <= CELLS_PER_SCREEN:
         parser.error("--start-cell は 1〜35 で指定してください")
-    if arguments.count < 1 or arguments.start_cell + arguments.count - 1 > CELLS_PER_SCREEN:
-        parser.error("--count は画面内の残りのマス数以下にしてください")
+    if arguments.count is not None and arguments.count < 1:
+        parser.error("--count は1以上で指定してください")
+    if arguments.screens is not None and arguments.screens < 1:
+        parser.error("--screens は1以上で指定してください")
+    if arguments.until_no is not None and not 1 <= arguments.until_no <= MAX_MONSTER_NUMBER:
+        parser.error(f"--until-no は 1〜{MAX_MONSTER_NUMBER} で指定してください")
     return arguments
+
+
+def past_until(monster_number: int, until_number: int | None, order: str) -> bool:
+    if until_number is None:
+        return False
+    return monster_number < until_number if order == "desc" else monster_number > until_number
+
+
+def capture_cell(
+    adb: str,
+    baseline: Image.Image,
+    tap: tuple[int, int],
+    screen_number: int,
+    cell_number: int,
+    output_directory: Path,
+    arguments: argparse.Namespace,
+    candidates: list[dict[str, object]],
+) -> tuple[dict[str, object], bool]:
+    """Open one cell, read it, and come back. The flag is True when its No is past --until-no."""
+    run_adb(adb, "shell", "input", "tap", str(tap[0]), str(tap[1]))
+    opened_detail = False
+    try:
+        detail = wait_for_detail(adb, baseline)
+        opened_detail = True
+        header = detail.crop(DETAIL_HEADER_BOX)
+        badge = detail.crop(FORM_BADGE_BOX)
+        header_file = f"header-{screen_number:02d}-{cell_number:02d}.png"
+        badge_file = f"form-{screen_number:02d}-{cell_number:02d}.png"
+        save_image_new(output_directory / header_file, header)
+        save_image_new(output_directory / badge_file, badge)
+        candidate: dict[str, object] = {
+            "screen": screen_number,
+            "cell": cell_number,
+            "monster_no": "",
+            "name": "",
+            "form": "",
+            "header_image": header_file,
+            "form_image": badge_file,
+        }
+        beyond_range = False
+        try:
+            monster_number, name = read_header(header, arguments.model)
+            candidate["monster_no"] = monster_number
+            candidate["name"] = name
+            beyond_range = past_until(monster_number, arguments.until_no, arguments.order)
+            if not beyond_range:
+                candidate["form"] = read_form(badge, arguments.model)
+        finally:
+            # Keep partial reads for manual fixing, but never a monster outside the requested range.
+            if not beyond_range:
+                candidates.append(candidate)
+                append_candidate(output_directory / "candidates.jsonl", candidate)
+        return candidate, beyond_range
+    finally:
+        if opened_detail:
+            return_to_list(adb, baseline)
+
+
+def scroll_to_next_screen(
+    adb: str, baseline: Image.Image, offset: int, reference_row: int
+) -> tuple[Image.Image, int, int] | None:
+    """Scroll so the last read row comes to the top, and prove it did by finding that row again.
+
+    Returns the new screen, its grid offset, and the row where the last read row now is.
+    None means the list did not move: the end of the list.
+    """
+    signature = row_signature(baseline, reference_row, offset)
+    distance = label_top(reference_row, offset) - FIRST_LABEL_TOP
+    for _ in range(SCROLL_ATTEMPTS):
+        drag_list_up(adb, distance)
+        screen = wait_until_still(adb)
+        new_offset = grid_offset(screen)
+        matched_row = find_row(screen, new_offset, signature)
+        if matched_row is None:
+            raise CaptureError("スクロール後に前の画面の最後の段が見つかりません。取りこぼしを避けるため止めました")
+        if matched_row > reference_row:
+            raise CaptureError("一覧が逆向きに動きました。スマホの画面を確認してください")
+        if matched_row < reference_row or abs(new_offset - offset) > NO_MOVEMENT_OFFSET_TOLERANCE:
+            return screen, new_offset, matched_row
+    return None
 
 
 def ensure_number_order(monster_number: int, previous_number: int | None, order: str) -> None:
@@ -627,53 +874,69 @@ def main() -> int:
             raise CaptureError("ADB の接続を確認してください")
         ensure_game_in_foreground(adb)
         baseline = capture_screen(adb)
-        ensure_list_visible(baseline)
+        offset = grid_offset(baseline)
         output_directory = create_output_directory()
-        save_image_new(output_directory / "list.png", masked_list(baseline))
     except CaptureError as error:
         print(f"開始できません: {error}", file=sys.stderr)
         return 1
 
     candidates: list[dict[str, object]] = []
+    list_files: list[str] = []
     failure: str | None = None
+    finished_reason = ""
     previous_number: int | None = None
+    screen_number = 1
+    rows_to_read = visible_rows(offset)
     try:
-        for cell_number in range(arguments.start_cell, arguments.start_cell + arguments.count):
-            row, column = divmod(cell_number - 1, len(COLUMN_CENTERS))
-            print(f"{cell_number}/35: 詳細画面を開きます", flush=True)
-            run_adb(adb, "shell", "input", "tap", str(COLUMN_CENTERS[column]), str(ROW_CENTERS[row]))
-            opened_detail = False
-            try:
-                detail = wait_for_detail(adb, baseline)
-                opened_detail = True
-                header = detail.crop(DETAIL_HEADER_BOX)
-                badge = detail.crop(FORM_BADGE_BOX)
-                header_file = f"header-{cell_number:02d}.png"
-                badge_file = f"form-{cell_number:02d}.png"
-                save_image_new(output_directory / header_file, header)
-                save_image_new(output_directory / badge_file, badge)
-                candidate: dict[str, object] = {
-                    "cell": cell_number,
-                    "monster_no": "",
-                    "name": "",
-                    "form": "",
-                    "header_image": header_file,
-                    "form_image": badge_file,
-                }
-                try:
-                    monster_number, name = read_header(header, arguments.model)
-                    candidate["monster_no"] = monster_number
-                    candidate["name"] = name
-                    candidate["form"] = read_form(badge, arguments.model)
-                finally:
-                    candidates.append(candidate)
-                    append_candidate(output_directory / "candidates.jsonl", candidate)
+        while not finished_reason:
+            list_file = f"list-{screen_number:02d}.png"
+            save_image_new(output_directory / list_file, aligned_list_image(baseline, offset, visible_rows(offset)))
+            list_files.append(list_file)
+
+            cells = [
+                (row, column, (row - 1) * len(COLUMN_CENTERS) + column + 1)
+                for row in rows_to_read
+                for column in range(len(COLUMN_CENTERS))
+            ]
+            if screen_number == 1:
+                cells = [cell for cell in cells if cell[2] >= arguments.start_cell]
+            # Cells after the last label are the empty end of the list. Cells under the counter cannot be judged.
+            present = [has_label(baseline, row, column, offset) or under_counter(row, column, offset) for row, column, _ in cells]
+            last_present = max((index for index, is_present in enumerate(present) if is_present), default=-1)
+            empty_tail = last_present < len(cells) - 1
+
+            for row, column, cell_number in cells[: last_present + 1]:
+                if arguments.count is not None and len(candidates) >= arguments.count:
+                    finished_reason = f"指定の {arguments.count} 件を読みました"
+                    break
+                print(f"画面{screen_number} マス{cell_number}: 詳細画面を開きます", flush=True)
+                tap = (COLUMN_CENTERS[column], label_top(row, offset) - TAP_ABOVE_LABEL)
+                candidate, beyond_range = capture_cell(
+                    adb, baseline, tap, screen_number, cell_number, output_directory, arguments, candidates
+                )
+                monster_number = int(candidate["monster_no"])
+                if beyond_range:
+                    finished_reason = f"No.{monster_number} が --until-no の範囲を越えたので終了しました"
+                    break
                 ensure_number_order(monster_number, previous_number, arguments.order)
                 previous_number = monster_number
-                print(f"  No.{monster_number}: {name or '名前待ち'} / {candidate['form'] or '形態待ち'}", flush=True)
-            finally:
-                if opened_detail:
-                    return_to_list(adb, baseline)
+                print(f"  No.{monster_number}: {candidate['name'] or '名前待ち'} / {candidate['form'] or '形態待ち'}", flush=True)
+            if finished_reason:
+                break
+            if arguments.screens is not None and screen_number >= arguments.screens:
+                finished_reason = f"指定の {arguments.screens} 画面を読みました"
+                break
+
+            print("次の画面へスクロールします", flush=True)
+            scrolled = scroll_to_next_screen(adb, baseline, offset, max(visible_rows(offset)))
+            if scrolled is None:
+                finished_reason = "一覧の終わりまで読みました"
+                break
+            if empty_tail:
+                raise CaptureError("ラベルの見えないマスがありましたが、一覧はまだ続いています。暗い表示などを確認してください")
+            baseline, offset, matched_row = scrolled
+            rows_to_read = [row for row in visible_rows(offset) if row > matched_row]
+            screen_number += 1
     except (CaptureError, KeyboardInterrupt) as error:
         failure = "ユーザー操作で中断" if isinstance(error, KeyboardInterrupt) else str(error)
         print(f"停止: {failure}", file=sys.stderr)
@@ -681,7 +944,10 @@ def main() -> int:
     review_candidates = add_neighbor_spaces(candidates)
     save_candidates_new(output_directory / "candidates-suggested.jsonl", review_candidates)
     render_review(output_directory / "review.html", review_candidates, failure)
-    print(f"一覧画像: {output_directory / 'list.png'}")
+    if finished_reason:
+        print(finished_reason)
+    print(f"読んだマス: {len(candidates)} 件 / 画面: {screen_number}")
+    print(f"一覧画像: {', '.join(str(output_directory / name) for name in list_files)}")
     print(f"確認画面: {output_directory / 'review.html'}")
     return 1 if failure else 0
 
