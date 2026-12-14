@@ -52,3 +52,6 @@ next-env.d.ts
 .venv/
 __pycache__/
 *.pyc
+
+# Codex のリモート操作で添付した画像（個人の画面が写るのでコミットしない）
+.codex-remote-attachments/
